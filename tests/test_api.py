@@ -38,7 +38,14 @@ def test_replay_in_commit_order_and_point_view(client):
 
     r = client.post("/replay", json={})
     assert r.status_code == 200
-    assert r.json() == {"applied": 3, "applied_seq": 3, "revoked_exports": []}
+    assert r.json() == {
+        "applied": 3,
+        "applied_seq": 3,
+        "revoked_exports": [],
+        "skipped_ops": 0,
+        "skipped_seqs": [],
+        "readings_table_writes": 3,
+    }
 
     view = client.get("/points/P1/readings").json()
     assert [i["id"] for i in view["items"]] == [1, 2, 3]
@@ -224,6 +231,176 @@ def test_export_only_sees_applied_state(client):
     page = client.get(f"/exports/{export['export_id']}/readings").json()
     assert [i["id"] for i in page["items"]] == [1]
     assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [1, 2]
+
+
+def test_backlog_insert_then_delete_skips_both_writes_and_interleaves(client):
+    # ids 11 and 12 interleave; only 13 survives. At the start of the attempt
+    # none of these ids exists, so 11 and 12 each form an in-batch pair.
+    ingest(
+        client,
+        insert(11, "P1", 1.0),
+        insert(12, "P1", 2.0),
+        delete(11),
+        insert(13, "P1", 3.0),
+        delete(12),
+    )
+    r = client.post("/replay", json={}).json()
+    # 5 ops applied, 4 elided, only the surviving insert touches readings
+    assert r["applied"] == 5 and r["applied_seq"] == 5
+    assert r["skipped_ops"] == 4
+    assert r["skipped_seqs"] == [1, 2, 3, 5]
+    assert r["readings_table_writes"] == 1
+    state = client.get("/state").json()
+    assert state["applied_seq"] == 5 and state["pending_ops"] == 0
+    assert state["retained_deleted_count"] == 0
+    # elided ids leave no row at all; only the surviving reading is visible
+    view = client.get("/points/P1/readings").json()
+    assert [i["id"] for i in view["items"]] == [13]
+
+
+def test_backlog_pairing_is_confined_to_the_limit_window(client):
+    # seq 1: insert 21, seq 2: insert 22 -> the first limit=2 batch cannot see
+    # the deletes, so it must write both rows; no pairing crosses the boundary.
+    ingest(
+        client,
+        insert(21, "P1", 1.0),
+        insert(22, "P1", 2.0),
+        delete(21),
+        delete(22),
+    )
+    first = client.post("/replay", json={"limit": 2}).json()
+    assert first["applied"] == 2
+    assert first["skipped_ops"] == 0 and first["skipped_seqs"] == []
+    assert first["readings_table_writes"] == 2
+
+    # now 21/22 already exist, so their deletes are ordinary deletes
+    second = client.post("/replay", json={}).json()
+    assert second["applied"] == 2
+    assert second["skipped_ops"] == 0
+    assert second["readings_table_writes"] == 2
+    assert client.get("/points/P1/readings").json()["items"] == []
+
+
+def test_insert_cut_off_before_delete_still_gets_written(client):
+    # limit stops on the insert, so the later delete cannot pair with it.
+    ingest(client, insert(31, "P1", 1.0), delete(31), insert(32, "P1", 2.0))
+    first = client.post("/replay", json={"limit": 1}).json()
+    assert first["applied"] == 1 and first["readings_table_writes"] == 1
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [31]
+    # id 31 now exists: its delete is a real delete; 32 is a real insert
+    second = client.post("/replay", json={}).json()
+    assert second["skipped_ops"] == 0 and second["readings_table_writes"] == 2
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [32]
+
+
+def test_retained_deleted_id_counts_as_present_so_pair_is_not_elided(client):
+    ingest(client, insert(41, "P1", 1.0), insert(42, "P1", 2.0))
+    client.post("/replay", json={})
+    export = client.post("/exports", json={"point": "P1"}).json()
+    # 41 becomes a retained tombstone pinned by the export
+    ingest(client, delete(41))
+    client.post("/replay", json={})
+
+    # re-inserting the retained id is a genuine conflict, not an elidable pair
+    ingest(client, insert(41, "P1", 9.0), delete(41))
+    r = client.post("/replay", json={})
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["error"] == "replay_failed" and detail["seq"] == 4
+    assert detail["rolled_back"] is True
+    # whole batch rolled back: watermark, tombstone and export are untouched
+    state = client.get("/state").json()
+    assert state["applied_seq"] == 3
+    assert [d["id"] for d in state["retained_deleted_readings"]] == [41]
+    assert client.get(f"/exports/{export['export_id']}/readings").status_code == 200
+
+
+def test_skipped_ops_still_advance_watermark_and_count_as_applied(client):
+    ingest(client, insert(51, "P1", 1.0), delete(51), insert(52, "P1", 2.0))
+    r = client.post("/replay", json={}).json()
+    assert r["applied"] == 3 and r["applied_seq"] == 3
+    assert r["skipped_ops"] == 2 and r["readings_table_writes"] == 1
+    state = client.get("/state").json()
+    assert state["applied_seq"] == 3 and state["pending_ops"] == 0
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [52]
+
+
+def test_duplicate_insert_inside_backlog_still_fails_and_rolls_back(client):
+    # 71 forms an elidable pair (seq 1 + seq 4); 72 is inserted twice with no
+    # delete between them, so the ordered dedup check must still fail at seq 3.
+    ingest(
+        client,
+        insert(71, "P1", 1.0),
+        insert(72, "P1", 2.0),
+        insert(72, "P1", 3.0),
+        delete(71),
+    )
+    r = client.post("/replay", json={})
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["seq"] == 3
+    state = client.get("/state").json()
+    assert state["applied_seq"] == 0 and state["pending_ops"] == 4
+    assert client.get("/points/P1/readings").json()["items"] == []
+
+
+def test_reinsert_after_a_closed_backlog_pair_still_legal(client):
+    # seq1/seq4 pair is elided; after the delete closes it, a fresh insert of
+    # the same id at seq5 is a normal legal insert, not a duplicate.
+    ingest(
+        client,
+        insert(81, "P1", 1.0),
+        insert(82, "P1", 2.0),
+        insert(83, "P1", 3.0),
+        delete(81),
+        insert(81, "P1", 4.0),
+    )
+    r = client.post("/replay", json={}).json()
+    assert r["applied"] == 5
+    assert r["skipped_ops"] == 2
+    assert r["skipped_seqs"] == [1, 4]
+    assert r["readings_table_writes"] == 3
+    assert sorted(i["id"] for i in client.get("/points/P1/readings").json()["items"]) == [
+        81,
+        82,
+        83,
+    ]
+
+
+def test_fail_at_seq_hits_even_elided_ops_and_rolls_back(client):
+    # both pairs would be elided, but fail_at_seq=3 (a delete that would have
+    # skipped its write) must still be checked in original order and roll back.
+    ingest(
+        client,
+        insert(91, "P1", 1.0),
+        insert(92, "P1", 2.0),
+        delete(91),
+        delete(92),
+    )
+    r = client.post("/replay", json={"fail_at_seq": 3})
+    assert r.status_code == 409
+    assert r.json()["detail"]["seq"] == 3
+    state = client.get("/state").json()
+    assert state["applied_seq"] == 0 and state["pending_ops"] == 4
+    assert state["retained_deleted_count"] == 0
+    assert client.get("/points/P1/readings").json()["items"] == []
+    # retry without the fault: the whole batch now elides as planned
+    r = client.post("/replay", json={}).json()
+    assert r["applied"] == 4 and r["skipped_ops"] == 4
+    assert r["readings_table_writes"] == 0
+    assert client.get("/state").json()["pending_ops"] == 0
+
+
+def test_empty_replay_reports_elision_accounting_fields(client):
+    r = client.post("/replay", json={}).json()
+    assert r == {
+        "applied": 0,
+        "applied_seq": 0,
+        "revoked_exports": [],
+        "skipped_ops": 0,
+        "skipped_seqs": [],
+        "readings_table_writes": 0,
+    }
 
 
 def test_httpx_client_smoke():

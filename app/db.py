@@ -5,6 +5,13 @@ connection, one re-entrant lock.  Replay, ingest, export creation and export
 pagination all take the same lock, so every transaction is serialised while
 still being short (an export page is a keyset query, never a materialised
 copy).  A replay therefore never waits for an export "session" to finish.
+
+Backlog write-elision: during a backlogged replay a reading is often inserted
+and later expired again inside one attempt.  When the id is absent at the
+start of the attempt (retained deleted rows count as present), the matched
+insert/delete pair still replays in order and advances the watermark, but
+skips both readings-table writes -- different ids may interleave and pairing
+is confined to the ops the ``limit`` selected.
 """
 
 from __future__ import annotations
@@ -219,6 +226,14 @@ class Store:
         A simulated failure at ``fail_at_seq`` (or any invalid op) rolls the
         whole attempt back: visible readings, export snapshots, pins and the
         applied watermark stay exactly as they were before the call.
+
+        Backlog write-elision: when a reading id is absent from the store at
+        the start of this attempt and an insert of that id is later reversed
+        by a delete inside the same attempt, the matched pair is still applied
+        logically (it advances the watermark and takes part in the ordered
+        dedup/retention/fail checks) but both ops skip every readings-table
+        write.  Distinct ids may interleave; pairing only spans the ops the
+        ``limit`` actually selected.
         """
         with self._tx() as cur:
             applied = self._applied_seq(cur)
@@ -232,13 +247,35 @@ class Store:
                     "applied": 0,
                     "applied_seq": applied,
                     "revoked_exports": [],
+                    "skipped_ops": 0,
+                    "skipped_seqs": [],
+                    "readings_table_writes": 0,
                 }
 
+            skip_seqs = self._plan_skips(cur, rows)
+
             revoked: list[dict[str, Any]] = []
+            # Ids whose matched backlog insert was elided: they exist
+            # logically while the pair is open, so a later physical insert in
+            # the same batch still trips the duplicate-insert check.
+            ghost: set[int] = set()
+            skipped = 0
+            readings_writes = 0
             for row in rows:
                 if fail_at_seq is not None and row["seq"] >= fail_at_seq:
                     raise ReplayFailure(int(row["seq"]), "simulated failure (fail_at_seq)")
-                self._apply_op(cur, row)
+                if row["seq"] in skip_seqs:
+                    # Applied in order but with no readings-table write: no
+                    # tombstone, no retention pressure, no export impact. The
+                    # op still counts towards this attempt's applied watermark.
+                    skipped += 1
+                    reading_id = int(row["reading_id"])
+                    if row["op"] == "insert":
+                        ghost.add(reading_id)
+                    else:
+                        ghost.discard(reading_id)
+                    continue
+                readings_writes += self._apply_op(cur, row, ghost)
                 revoked.extend(self._enforce_retention(cur))
 
             new_applied = int(rows[-1]["seq"])
@@ -250,15 +287,65 @@ class Store:
                 "applied": len(rows),
                 "applied_seq": new_applied,
                 "revoked_exports": list(deduped.values()),
+                "skipped_ops": skipped,
+                "skipped_seqs": sorted(skip_seqs),
+                "readings_table_writes": readings_writes,
             }
 
-    def _apply_op(self, cur: sqlite3.Cursor, row: sqlite3.Row) -> None:
+    def _plan_skips(
+        self, cur: sqlite3.Cursor, rows: list[sqlite3.Row]
+    ) -> set[int]:
+        """Find backlog insert/delete pairs whose readings writes can be elided.
+
+        Only the ops already selected for this attempt are considered, so a
+        ``limit`` boundary never pairs across batches, and the original seq
+        order is preserved.  An id qualifies only when the store has no row
+        for it at the start of the attempt -- a retained
+        ``status='deleted'`` row still counts as present -- and when one of
+        its inserts is later reversed by a delete within this same attempt.
+        Distinct ids may interleave; each delete closes one still-open insert
+        of the same id (stack order is irrelevant for distinct seqs).
+        """
+        ids = {int(r["reading_id"]) for r in rows}
+        present: set[int] = set()
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            present = {
+                int(r["id"])
+                for r in cur.execute(
+                    f"SELECT id FROM readings WHERE id IN ({placeholders})", tuple(ids)
+                ).fetchall()
+            }
+        open_inserts: dict[int, list[int]] = {}
+        skip: set[int] = set()
+        for row in rows:
+            reading_id = int(row["reading_id"])
+            if reading_id in present:
+                # An existing (active or retained-deleted) row means the
+                # insert is a real conflict candidate; nothing to elide.
+                continue
+            seq = int(row["seq"])
+            if row["op"] == "insert":
+                open_inserts.setdefault(reading_id, []).append(seq)
+            else:
+                pending = open_inserts.get(reading_id)
+                if pending:
+                    # Reverse one still-open insert of this id: drop both the
+                    # legal insert write and this batch's matching delete write.
+                    skip.add(pending.pop())
+                    skip.add(seq)
+        return skip
+
+    def _apply_op(
+        self, cur: sqlite3.Cursor, row: sqlite3.Row, ghost: set[int]
+    ) -> int:
+        """Apply one op to the readings table; return the number of writes used."""
         reading_id = int(row["reading_id"])
         if row["op"] == "insert":
             existing = cur.execute(
                 "SELECT status FROM readings WHERE id = ?", (reading_id,)
             ).fetchone()
-            if existing is not None:
+            if existing is not None or reading_id in ghost:
                 raise ReplayFailure(
                     int(row["seq"]), f"insert of reading {reading_id} conflicts with existing row"
                 )
@@ -267,12 +354,14 @@ class Store:
                 "VALUES(?, ?, ?, 'active', ?, ?)",
                 (reading_id, row["point"], float(row["value"]), row["seq"], row["seq"]),
             )
-            return
+            return 1
 
         current = cur.execute(
             "SELECT status FROM readings WHERE id = ?", (reading_id,)
         ).fetchone()
         if current is None:
+            # A delete matched to an elided insert never reaches this method;
+            # anything else here is genuinely an unknown reading.
             raise ReplayFailure(
                 int(row["seq"]), f"delete of unknown reading {reading_id}"
             )
@@ -282,7 +371,7 @@ class Store:
                 "UPDATE readings SET last_seq = MAX(last_seq, ?) WHERE id = ?",
                 (row["seq"], reading_id),
             )
-            return
+            return 1
 
         pinned = cur.execute(
             "SELECT 1 FROM export_pins WHERE reading_id = ? LIMIT 1", (reading_id,)
@@ -297,6 +386,7 @@ class Store:
         else:
             # No export needs it: delete immediately, no retention pressure.
             cur.execute("DELETE FROM readings WHERE id = ?", (reading_id,))
+        return 1
 
     def _enforce_retention(self, cur: sqlite3.Cursor) -> list[dict[str, Any]]:
         """Keep at most ``retention_limit`` distinct deleted readings.

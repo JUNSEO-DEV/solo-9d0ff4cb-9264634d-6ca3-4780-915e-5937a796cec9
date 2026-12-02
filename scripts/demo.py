@@ -46,6 +46,12 @@ def replay(**kwargs) -> dict:
     return payload
 
 
+def replay_expect_conflict(**kwargs) -> tuple[int, dict]:
+    status, payload = call("POST", "/replay", kwargs)
+    assert status == 409, (status, payload)
+    return status, payload
+
+
 def insert(reading_id: int, value: float) -> dict:
     return {"op": "insert", "id": reading_id, "point": POINT, "value": value}
 
@@ -129,6 +135,62 @@ def main() -> int:
     ingest(delete(1005))
     r = replay()
     print("revoked:", [(x["export_id"], x["reason"]) for x in r["revoked_exports"]])
+
+    step("backlog catch-up: interleaved insert/delete pairs elide readings-table writes")
+    # 2001 and 2002 are each inserted then expired within one replay attempt;
+    # 2003 survives. The two ids interleave, and none exists at attempt start.
+    ingest(
+        insert(2001, -30.0),
+        insert(2002, -31.0),
+        delete(2001),
+        insert(2003, -32.0),
+        delete(2002),
+    )
+    r = replay()
+    print(
+        f"applied={r['applied']} skipped={r['skipped_ops']} seqs={r['skipped_seqs']} "
+        f"readings_table_writes={r['readings_table_writes']}"
+    )
+    assert r["applied"] == 5 and r["skipped_ops"] == 4
+    assert r["readings_table_writes"] == 1
+    print("point view:", [i["id"] for i in call("GET", f"/points/{POINT}/readings?limit=100")[1]["items"]])
+
+    step("backlog limit window: an insert cut off before its delete is still written")
+    ingest(insert(2011, -33.0), delete(2011), insert(2012, -34.0))
+    first = replay(limit=1)
+    print(
+        f"first batch: applied={first['applied']} skipped={first['skipped_ops']} "
+        f"writes={first['readings_table_writes']}"
+    )
+    assert first["skipped_ops"] == 0 and first["readings_table_writes"] == 1
+    rest = replay()
+    print(
+        f"rest batch: applied={rest['applied']} skipped={rest['skipped_ops']} "
+        f"writes={rest['readings_table_writes']}"
+    )
+    # 2011 now exists, so its delete is a real delete; only 2012 is inserted
+    assert rest["skipped_ops"] == 0 and rest["readings_table_writes"] == 2
+
+    step("backlog failure: fail_at_seq on an elided op still rolls the batch back")
+    _, before = call("GET", "/state")
+    ingest(insert(2021, -35.0), insert(2022, -36.0), delete(2021), delete(2022))
+    status, detail = replay_expect_conflict(fail_at_seq=before["applied_seq"] + 3)
+    print("replay status:", status, "detail:", detail)
+    _, after = call("GET", "/state")
+    print(
+        "watermark unchanged:",
+        before["applied_seq"] == after["applied_seq"],
+        "| pending stays:",
+        after["pending_ops"],
+    )
+    assert before["applied_seq"] == after["applied_seq"]
+    # retry without the fault: all four ops now elide, zero readings-table writes
+    retried = replay()
+    print(
+        f"retried: applied={retried['applied']} skipped={retried['skipped_ops']} "
+        f"writes={retried['readings_table_writes']}"
+    )
+    assert retried["skipped_ops"] == 4 and retried["readings_table_writes"] == 0
 
     step("simulated replay failure: 409, state and pagination unchanged")
     ingest(delete(1006))

@@ -23,6 +23,10 @@ DESCRIPTION = """
 
 * **回放**：`POST /ingest` 只把提交追加到回放日志；`POST /replay` 才按 seq（提交顺序）应用，
   失败会整批回滚，读数与导出保持不变。
+* **积压省写**：同一轮回放里先新增、后到期删除的读数，若本轮开始时库中没有该编号
+  （留存的 `deleted` 行也算存在），配对的新增/删除照常计入回放但跳过读数表写入；
+  不同编号可交错，配对只发生在 `limit` 实际选中的日志内。响应给出 `skipped_ops`
+  与 `readings_table_writes`。
 * **普通查询**：`GET /points/{point}/readings` 只返回回放后的现状（已删读数不出现）。
 * **导出**：`POST /exports` 在开启时固定当时可见的读数编号（不复制读数），
   之后用 `GET /exports/{id}/readings?after=<last id>` 按编号翻页，读原快照。
@@ -116,7 +120,10 @@ def create_app(db_path: str | None = None, retention_limit: int | None = None) -
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"accepted": len(seqs), "seqs": seqs}
 
-    @app.post("/replay", summary="Replay pending ops in commit order")
+    @app.post(
+        "/replay",
+        summary="Replay pending ops in commit order, eliding matched backlog insert/delete pairs",
+    )
     def replay(request: Request, body: ReplayRequest | None = None) -> dict:
         body = body or ReplayRequest()
         try:
